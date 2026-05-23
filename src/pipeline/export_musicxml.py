@@ -232,6 +232,15 @@ def _append_event_to_voice(voice, event) -> None:
     voice.append(event)
 
 
+def _get_last_signature_in_part(part, sig_class):
+    _, _, _, _, _, _, stream = _require_music21()
+    for measure in reversed(list(part.getElementsByClass(stream.Measure))):
+        sig = measure.getElementsByClass(sig_class).first()
+        if sig is not None:
+            return sig
+    return None
+
+
 def append_tokens_to_part(part, tokens: Sequence[str]) -> None:
     chord, _, _, _, _, note, stream = _require_music21()
     articulations, dynamics, expressions, spanner, tie = _require_music21_notation()
@@ -367,6 +376,16 @@ def append_tokens_to_part(part, tokens: Sequence[str]) -> None:
         if token == "<measure_end>":
             if current_measure is None:
                 raise ValueError("Encountered <measure_end> without active measure.")
+            # Consolidate all-rest voices into a single whole-measure rest.
+            # This converts slash-notation measures (rest _whole + rest _half in 12/8)
+            # into one clean rest symbol instead of two stacked rests.
+            for v_id in list(voices):
+                v_elements = list(voices[v_id])
+                if v_elements and all(isinstance(e, note.Rest) for e in v_elements):
+                    total_ql = sum(float(e.duration.quarterLength) for e in v_elements)
+                    new_v = stream.Voice(id=f"voice_{v_id}")
+                    new_v.append(note.Rest(quarterLength=total_ql))
+                    voices[v_id] = new_v
             if len(voices) == 1 and 1 in voices:
                 for element in voices[1]:
                     current_measure.append(element)
@@ -386,17 +405,38 @@ def append_tokens_to_part(part, tokens: Sequence[str]) -> None:
             continue
 
         if token.startswith("clef-"):
-            pending_clef = _parse_clef(token)
+            new_clef = _parse_clef(token)
+            if new_clef is not None:
+                from music21 import clef as m21_clef
+                last_clef = _get_last_signature_in_part(part, m21_clef.Clef)
+                if last_clef is None or type(last_clef) != type(new_clef):
+                    pending_clef = new_clef
+            else:
+                pending_clef = new_clef
             idx += 1
             continue
 
         if token.startswith("keySignature-"):
-            pending_key = _parse_key_signature(token)
+            new_key = _parse_key_signature(token)
+            if new_key is not None:
+                from music21 import key as m21_key
+                last_key = _get_last_signature_in_part(part, m21_key.KeySignature)
+                if last_key is None or last_key.sharps != new_key.sharps:
+                    pending_key = new_key
+            else:
+                pending_key = new_key
             idx += 1
             continue
 
         if token.startswith("timeSignature-"):
-            pending_time = _parse_time_signature(token)
+            new_time = _parse_time_signature(token)
+            if new_time is not None:
+                from music21 import meter as m21_meter
+                last_time = _get_last_signature_in_part(part, m21_meter.TimeSignature)
+                if last_time is None or last_time.ratioString != new_time.ratioString:
+                    pending_time = new_time
+            else:
+                pending_time = new_time
             idx += 1
             continue
 
@@ -552,6 +592,31 @@ def append_tokens_to_part(part, tokens: Sequence[str]) -> None:
         part.insert(0, slur)
 
 
+def _equalize_part_measures(parts: Dict[str, object], score: "AssembledScore") -> None:
+    """Pad shorter parts with whole-measure rests to match the longest part."""
+    _, _, _, _, meter, note_mod, stream = _require_music21()
+    if not parts:
+        return
+    measure_counts = {label: len(list(part.getElementsByClass(stream.Measure))) for label, part in parts.items()}
+    max_count = max(measure_counts.values(), default=0)
+    if max_count == 0:
+        return
+
+    rest_ql = 4.0
+    for sys in score.systems:
+        if sys.canonical_time_signature:
+            from src.pipeline.assemble_score import TIME_SIG_BEATS
+            rest_ql = TIME_SIG_BEATS.get(sys.canonical_time_signature, 4.0)
+            break
+
+    for label, part in parts.items():
+        current = measure_counts[label]
+        for num in range(current + 1, max_count + 1):
+            m = stream.Measure(number=num)
+            m.append(note_mod.Rest(quarterLength=rest_ql))
+            part.append(m)
+
+
 def assembled_score_to_music21(score: AssembledScore):
     _, _, _, _, _, _, stream = _require_music21()
     music_score = stream.Score(id="omr_score")
@@ -562,6 +627,8 @@ def assembled_score_to_music21(score: AssembledScore):
         for staff in system.staves:
             part = parts.setdefault(staff.part_label, stream.Part(id=staff.part_label))
             append_tokens_to_part(part, staff.tokens)
+
+    _equalize_part_measures(parts, score)
 
     for label in score.part_order:
         music_score.append(parts[label])

@@ -320,11 +320,28 @@ def _enforce_global_key_time(
     return fixed
 
 
+def _all_treble_clef(staves: Sequence[StaffRecognitionResult]) -> bool:
+    """Return True if every staff has a treble clef — indicates a single-staff lead sheet."""
+    if not staves:
+        return False
+    for staff in staves:
+        clef = _extract_first(staff.tokens, "clef-")
+        if clef is None or not clef.startswith("clef-G"):
+            return False
+    return True
+
+
 def assemble_score(staves: Sequence[StaffRecognitionResult]) -> AssembledScore:
     # Pre-process: enforce consistent key/time signatures across all staves
     staves = _enforce_global_key_time(staves)
 
-    systems_raw = group_staves_into_systems(staves)
+    if _all_treble_clef(staves):
+        # Single-staff lead sheet: treat every crop as its own sequential system
+        # sorted by page then vertical position so measure order is correct.
+        sorted_staves = sorted(staves, key=lambda s: (s.location.page_index, s.location.y_center))
+        systems_raw = [[s] for s in sorted_staves]
+    else:
+        systems_raw = group_staves_into_systems(staves)
     assembled_systems: List[AssembledSystem] = []
     part_order_set: List[str] = []
 
